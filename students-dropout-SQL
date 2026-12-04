@@ -1,0 +1,248 @@
+-- ============================================================
+-- Student Dropout Risk Analysis (SQL)
+-- Table: students (100,000 rows, 34 columns)
+-- Target column: dropout (1 = left the program, 0 = stayed)
+-- Tool: SQLite (DB Browser for SQLite)
+-- ============================================================
+
+
+-- ------------------------------------------------------------
+-- STEP 1: Look at the data
+-- Why: always check what the data looks like before analysing it.
+-- ------------------------------------------------------------
+SELECT * FROM students LIMIT 5;
+
+
+-- ------------------------------------------------------------
+-- STEP 2: Baseline dropout rate
+-- Why: every other number is compared against this one.
+-- AVG of a 0/1 column = the share of 1s = the dropout rate.
+-- ------------------------------------------------------------
+SELECT
+  COUNT(*) AS total,
+  SUM(dropout) AS left_students,
+  ROUND(AVG(dropout) * 100, 1) AS dropout_pct
+FROM students;
+
+
+-- ------------------------------------------------------------
+-- STEP 3: Dropout by family income
+-- Why: one factor at a time first. GROUP BY splits students
+-- into groups and calculates each group separately.
+-- ------------------------------------------------------------
+SELECT
+  family_income_level,
+  COUNT(*) AS students,
+  ROUND(AVG(dropout) * 100, 1) AS dropout_pct
+FROM students
+GROUP BY family_income_level;
+
+
+-- ------------------------------------------------------------
+-- STEP 4A: Income + tuition status together
+-- Why: do two risk factors add up? ORDER BY DESC puts the
+-- riskiest group on top.
+-- ------------------------------------------------------------
+SELECT
+  family_income_level,
+  tuition_up_to_date,
+  COUNT(*) AS students,
+  ROUND(AVG(dropout) * 100, 1) AS dropout_pct
+FROM students
+GROUP BY family_income_level, tuition_up_to_date
+ORDER BY dropout_pct DESC;
+
+
+-- STEP 4B: Highest-risk group
+-- (low income + tuition not paid + attendance below 60%)
+SELECT
+  COUNT(*) AS students,
+  ROUND(AVG(dropout) * 100, 1) AS dropout_pct
+FROM students
+WHERE family_income_level = 'Low'
+  AND tuition_up_to_date = 0
+  AND attendance_rate < 60;
+
+
+-- STEP 4C: Lowest-risk group, for comparison
+-- (high income + tuition paid + attendance 60% or more)
+SELECT
+  COUNT(*) AS students,
+  ROUND(AVG(dropout) * 100, 1) AS dropout_pct
+FROM students
+WHERE family_income_level = 'High'
+  AND tuition_up_to_date = 1
+  AND attendance_rate >= 60;
+
+
+-- ------------------------------------------------------------
+-- STEP 5A: Attendance groups (CASE WHEN)
+-- Why: attendance has too many different values to group
+-- directly, so we create clear categories.
+-- The number in front of each label keeps the sort order right.
+-- ------------------------------------------------------------
+SELECT
+  CASE
+    WHEN attendance_rate < 60 THEN '1 Low'
+    WHEN attendance_rate < 80 THEN '2 Medium'
+    ELSE '3 High'
+  END AS attendance_group,
+  COUNT(*) AS students,
+  ROUND(AVG(dropout) * 100, 1) AS dropout_pct
+FROM students
+GROUP BY attendance_group
+ORDER BY attendance_group;
+
+
+-- STEP 5B: GPA groups (semester 1)
+SELECT
+  CASE
+    WHEN gpa_semester_1 < 2 THEN '1 Weak'
+    WHEN gpa_semester_1 < 3 THEN '2 Average'
+    ELSE '3 Strong'
+  END AS gpa_group,
+  COUNT(*) AS students,
+  ROUND(AVG(dropout) * 100, 1) AS dropout_pct
+FROM students
+GROUP BY gpa_group
+ORDER BY gpa_group;
+
+
+-- STEP 5C: Attendance and GPA together
+-- Why: does attendance still matter when GPA is the same?
+SELECT
+  CASE
+    WHEN attendance_rate < 60 THEN '1 Low'
+    WHEN attendance_rate < 80 THEN '2 Medium'
+    ELSE '3 High'
+  END AS attendance_group,
+  CASE
+    WHEN gpa_semester_1 < 2 THEN '1 Weak'
+    WHEN gpa_semester_1 < 3 THEN '2 Average'
+    ELSE '3 Strong'
+  END AS gpa_group,
+  COUNT(*) AS students,
+  ROUND(AVG(dropout) * 100, 1) AS dropout_pct
+FROM students
+GROUP BY attendance_group, gpa_group
+ORDER BY dropout_pct DESC;
+
+
+-- ------------------------------------------------------------
+-- STEP 6: Early-warning hypothesis
+-- Hypothesis: students whose GPA drops between semester 1 and 2
+-- are more likely to drop out. We test it instead of assuming it.
+-- ------------------------------------------------------------
+
+-- STEP 6A: How much did GPA change for everyone?
+SELECT
+  ROUND(AVG(gpa_semester_1), 2) AS avg_gpa1,
+  ROUND(AVG(gpa_semester_2), 2) AS avg_gpa2,
+  ROUND(AVG(gpa_semester_2 - gpa_semester_1), 2) AS avg_change
+FROM students;
+
+-- STEP 6B: Dropout by size of GPA change (naive comparison)
+SELECT
+  CASE
+    WHEN (gpa_semester_2 - gpa_semester_1) <= -1 THEN '1 Big drop'
+    WHEN (gpa_semester_2 - gpa_semester_1) < 0 THEN '2 Small drop'
+    ELSE '3 Same or up'
+  END AS change_group,
+  COUNT(*) AS students,
+  ROUND(AVG(dropout) * 100, 1) AS dropout_pct
+FROM students
+GROUP BY change_group
+ORDER BY change_group;
+
+-- STEP 6C: Fair comparison: students who started at the same GPA level
+-- Why: the naive result in 6B is misleading because the groups
+-- started at very different levels.
+SELECT
+  CASE
+    WHEN gpa_semester_1 < 2 THEN '1 Weak'
+    WHEN gpa_semester_1 < 3 THEN '2 Average'
+    ELSE '3 Strong'
+  END AS gpa_group,
+  CASE
+    WHEN (gpa_semester_2 - gpa_semester_1) <= -1 THEN '1 Big drop'
+    WHEN (gpa_semester_2 - gpa_semester_1) < 0 THEN '2 Small drop'
+    ELSE '3 Same or up'
+  END AS change_group,
+  COUNT(*) AS students,
+  ROUND(AVG(dropout) * 100, 1) AS dropout_pct
+FROM students
+GROUP BY gpa_group, change_group
+ORDER BY gpa_group, change_group;
+
+
+-- ------------------------------------------------------------
+-- STEP 7: Ranking the risk factors
+-- For each factor: dropout rate for students WITH the factor,
+-- dropout rate for everyone else, and the gap between them.
+-- A bigger gap = a stronger warning sign (not proof of cause).
+-- AVG(CASE WHEN condition THEN dropout END) ignores rows where
+-- the condition is false, so it averages only the matching rows.
+-- ------------------------------------------------------------
+SELECT
+  factor,
+  students,
+  risk_pct,
+  other_pct,
+  ROUND(risk_pct - other_pct, 1) AS gap
+FROM (
+  SELECT 'Weak GPA (<2)' AS factor,
+    COUNT(CASE WHEN gpa_semester_1 < 2 THEN 1 END) AS students,
+    ROUND(AVG(CASE WHEN gpa_semester_1 < 2 THEN dropout END) * 100, 1) AS risk_pct,
+    ROUND(AVG(CASE WHEN gpa_semester_1 >= 2 THEN dropout END) * 100, 1) AS other_pct
+  FROM students
+
+  UNION ALL
+  SELECT 'Failed 4+ units',
+    COUNT(CASE WHEN units_failed >= 4 THEN 1 END),
+    ROUND(AVG(CASE WHEN units_failed >= 4 THEN dropout END) * 100, 1),
+    ROUND(AVG(CASE WHEN units_failed < 4 THEN dropout END) * 100, 1)
+  FROM students
+
+  UNION ALL
+  SELECT 'Library 2 or less visits',
+    COUNT(CASE WHEN library_visits_per_month <= 2 THEN 1 END),
+    ROUND(AVG(CASE WHEN library_visits_per_month <= 2 THEN dropout END) * 100, 1),
+    ROUND(AVG(CASE WHEN library_visits_per_month > 2 THEN dropout END) * 100, 1)
+  FROM students
+
+  UNION ALL
+  SELECT 'Attendance <60',
+    COUNT(CASE WHEN attendance_rate < 60 THEN 1 END),
+    ROUND(AVG(CASE WHEN attendance_rate < 60 THEN dropout END) * 100, 1),
+    ROUND(AVG(CASE WHEN attendance_rate >= 60 THEN dropout END) * 100, 1)
+  FROM students
+
+  UNION ALL
+  SELECT 'Missed 4+ deadlines',
+    COUNT(CASE WHEN missed_deadlines >= 4 THEN 1 END),
+    ROUND(AVG(CASE WHEN missed_deadlines >= 4 THEN dropout END) * 100, 1),
+    ROUND(AVG(CASE WHEN missed_deadlines < 4 THEN dropout END) * 100, 1)
+  FROM students
+
+  UNION ALL
+  SELECT 'Low income',
+    COUNT(CASE WHEN family_income_level = 'Low' THEN 1 END),
+    ROUND(AVG(CASE WHEN family_income_level = 'Low' THEN dropout END) * 100, 1),
+    ROUND(AVG(CASE WHEN family_income_level <> 'Low' THEN dropout END) * 100, 1)
+  FROM students
+
+  UNION ALL
+  SELECT 'Tuition not paid',
+    COUNT(CASE WHEN tuition_up_to_date = 0 THEN 1 END),
+    ROUND(AVG(CASE WHEN tuition_up_to_date = 0 THEN dropout END) * 100, 1),
+    ROUND(AVG(CASE WHEN tuition_up_to_date = 1 THEN dropout END) * 100, 1)
+  FROM students
+
+  UNION ALL
+  SELECT 'Has a job',
+    COUNT(CASE WHEN part_time_job = 1 THEN 1 END),
+    ROUND(AVG(CASE WHEN part_time_job = 1 THEN dropout END) * 100, 1),
+    ROUND(AVG(CASE WHEN part_time_job = 0 THEN dropout END) * 100, 1)
+  FROM students
+)
+ORDER BY gap DESC;
